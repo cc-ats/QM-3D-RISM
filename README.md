@@ -205,6 +205,33 @@ $$
 
 ---
 
+## Options, convergence and known limitations (branch `fix/benchmark-step0`)
+
+`RISM_SCF` (and the command line) now take:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `xc` / `--xc` | `pbe0` | PySCF functional |
+| `closure` / `--closure` | `PSE3` | EPISOL closure (`KH` matches Quantum ESPRESSO) |
+| `temperature` / `--temperature` | `298` | solvent temperature (K) |
+| `solvent` / `--solvent` | `tip3p` | only TIP3P (EPISOL `tip3p-amber14.01A.gaff`); its charges and density are read from that file |
+| `gen_idc` / `--no-idc` | on | EPISOL ion-dipole correction |
+| `max_cycles`, `conv_tol`, `conv_tol_charge` | 50, 1e-6 Eh, 1e-4 e | RISM-SCF stops when the energy and charge changes are both below tolerance |
+| `rism_resolution`, `rism_err_tol`, `rism_steps` | 0.25 A, 1e-8, 5000 | 3D-RISM grid and solver |
+
+After the loop, 3D-RISM is rerun once with the final charges, so the reported excess chemical potential and the
+polarized density refer to the same charges. Warnings are printed if a 3D-RISM solve or a PySCF SCF does not converge.
+
+Known limitations:
+- Scheme I (`continuous`) is disabled. EPISOL 1.2.6 does not load `.coulomb` grids (`-cmd load:coul` calls a stub
+  that prints "load function is not finished"), so the solvent would only see the `.solute` point charges.
+- The Mulliken scheme can diverge with diffuse basis sets (seen for water with 6-311++G**).
+- Grids from `epipy.select_grid` are indexed `[x, y, z]`.
+
+Tests: `python tests/test_step0.py`. The Quantum ESPRESSO benchmark tools are in `benchmark/` (see its README).
+
+---
+
 ## Programmatic Usage (Python API)
 
 You can import and run the calculation as an object to easily extract physical energies and charges:

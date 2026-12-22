@@ -32,6 +32,98 @@ from pyscf import gto, scf, lib, dft, df
 from episol import epipy
 import matplotlib.pyplot as plt
 
+HARTREE_TO_KJ = 2625.5002          # kJ/mol per Hartree
+COULOMB_KJ_ANG = 1389.35485        # kJ/mol * Angstrom / e^2
+SUPPORTED_SOLVENTS = {'tip3p': 'tip3p-amber14.01A.gaff'}  # standardized on TIP3P (EPISOL's default solvent file)
+
+
+def read_episol_solvent(solvent_file):
+    """
+    Read the site charges and bulk density of a single-molecule EPISOL solvent file (.gaff).
+
+    Sites are grouped by the 'grp' column; one group is one column of EPISOL's dumped grids
+    (column 3 for the first group, 4 for the second, ...), in order of first appearance.
+
+    Returns:
+        dict with 'file', 'density' (molecules/A^3) and 'sites' (list of dicts with
+        'name', 'charge', 'multiplicity', 'column').
+    """
+    density = None
+    molecules = set()
+    groups, order = {}, []
+    section = None
+    with open(solvent_file, 'r') as f:
+        for raw in f:
+            line = raw.split('#')[0].strip()
+            if not line:
+                continue
+            if line.startswith('['):
+                section = line.strip('[]').strip().lower()
+                continue
+            parts = line.split()
+            if section == 'solvent' and parts[0] == 'density':
+                density = float(parts[1]) * 1e-3  # molecules/nm^3 -> molecules/A^3
+            elif section == 'atom' and len(parts) >= 5:
+                name, mole, grp, charge = parts[0], parts[1], int(parts[3]), float(parts[4])
+                molecules.add(mole)
+                if grp not in groups:
+                    groups[grp] = {'name': name, 'charge': charge, 'multiplicity': 0}
+                    order.append(grp)
+                elif abs(groups[grp]['charge'] - charge) > 1e-8:
+                    raise ValueError(f"Sites in group {grp} of {solvent_file} have different charges")
+                groups[grp]['multiplicity'] += 1
+    if density is None or not order:
+        raise ValueError(f"Could not read density and sites from {solvent_file}")
+    if len(molecules) != 1:
+        raise NotImplementedError(f"Only single-molecule solvents are supported, found {sorted(molecules)}")
+    sites = []
+    for k, grp in enumerate(order):
+        site = dict(groups[grp])
+        site['column'] = 3 + k
+        sites.append(site)
+    net = sum(s['charge'] * s['multiplicity'] for s in sites)
+    if abs(net) > 1e-6:
+        raise ValueError(f"Solvent molecule in {solvent_file} is not neutral (net charge {net})")
+    return {'file': solvent_file, 'density': density, 'sites': sites}
+
+
+def get_solvent_model(sol, solvent=None):
+    """Return the solvent model dict, reading it from the EPISOL solvent file used by `sol` if not given."""
+    if solvent is not None:
+        return solvent
+    return read_episol_solvent(sol.solvent_path + sol.solvent_top)
+
+
+def solvent_charge_density(sol, solvent=None):
+    """
+    Solvent charge density (e/A^3) on the EPISOL grid from the total correlation functions:
+        rho_q(r) = sum_s q_s * n_s * rho * h_s(r)
+    `epipy.select_grid` returns grids indexed [x, y, z], and so does this function.
+    """
+    solvent = get_solvent_model(sol, solvent)
+    rho = solvent['density']
+    grid = None
+    for site in solvent['sites']:
+        h = sol.select_grid(f"huv atom {site['column']}")
+        term = site['charge'] * site['multiplicity'] * rho * h
+        grid = term if grid is None else grid + term
+    return grid
+
+
+def read_rism_residual_from_log(log_path):
+    """Return the residual (stdev) of the last 3D-RISM iteration in an eprism3d log, or None."""
+    if not os.path.exists(log_path):
+        return None
+    with open(log_path, 'r') as f:
+        lines = f.readlines()
+    for line in reversed(lines):
+        if 'RISM-' in line and ' stdev ' in line:
+            try:
+                return float(line.split('stdev')[1].split()[0])
+            except (IndexError, ValueError):
+                return None
+    return None
+
 
 def update_solute_charges(solute_file, charges):
     """
@@ -287,23 +379,14 @@ def fit_esp_charges(mol, dm):
     sol = np.linalg.solve(A, B)
     return sol[:mol.natm]
 
-def compute_solvent_potential_at_nuclei(sol, mol, d):
+def compute_solvent_potential_at_nuclei(sol, mol, d, solvent=None):
     """
     Compute the solvent electrostatic potential at the solute nuclei
     directly from the solvent total correlation function (huv) using Coulomb's law.
     Excludes grid points inside the VdW cavity to prevent singularity.
     """
-    # 1. Extract huv grids for OW and HW
-    h_O = sol.select_grid('huv atom O')
-    h_H = sol.select_grid('huv atom H')
-    
-    # Solvent density and charges
-    rho_O = 0.03342288177 # molecules/A^3
-    rho_H = 2.0 * rho_O
-    q_O = -0.834
-    q_H = 0.417
-    
-    charge_grid = q_O * rho_O * h_O + q_H * rho_H * h_H
+    # 1. Solvent charge density, indexed [x, y, z]
+    charge_grid = solvent_charge_density(sol, solvent)
     resolution = sol.resolution
     dV = resolution**3
     q_k = charge_grid.ravel() * dV # in elementary charges e
@@ -343,22 +426,14 @@ def compute_solvent_potential_at_nuclei(sol, mol, d):
         
     return pot_at_nuclei
 
-def compute_solvent_potential_grid_fft(sol):
+def compute_solvent_potential_grid_fft(sol, solvent=None):
     """
     Compute the solvent electrostatic potential grid in kJ/mol/e
     directly from the solvent total correlation function (huv) using FFT 3D convolution.
+    The returned grid is indexed [x, y, z], like the grids from `epipy.select_grid`.
     """
-    h_O = sol.select_grid('huv atom O')
-    h_H = sol.select_grid('huv atom H')
-    
-    # Solvent density and charges (TIP3P-AMBER)
-    rho_O = 0.03342288177  # molecules/A^3
-    rho_H = 2.0 * rho_O
-    q_O = -0.834
-    q_H = 0.417
-    
-    # Solvent charge density in e/A^3
-    charge_grid = q_O * rho_O * h_O + q_H * rho_H * h_H
+    # Solvent charge density in e/A^3, indexed [x, y, z]
+    charge_grid = solvent_charge_density(sol, solvent)
     
     # Perform 3D FFT
     rho_k = np.fft.fftn(charge_grid)
@@ -382,27 +457,20 @@ def compute_solvent_potential_grid_fft(sol):
     pot_grid_solvent = np.real(np.fft.ifftn(pot_k)) * 1389.35485
     return pot_grid_solvent
 
-def compute_solvent_potential_at_coords_real_space(sol, target_coords_ang, d=None, downsample=2):
+def compute_solvent_potential_at_coords_real_space(sol, target_coords_ang, d=None, downsample=2, solvent=None):
     """
     Compute the solvent electrostatic potential at arbitrary target coordinates
     in Angstroms using direct real-space Coulomb summation.
-    
+
     Parameters:
         sol (epipy): EPISOL RISM object.
         target_coords_ang (numpy.ndarray): Target coordinates, shape (N_target, 3).
         d (numpy.ndarray): Shift vector to align coordinate systems.
         downsample (int): Downsampling factor for the source grid to speed up calculation.
+        solvent (dict): Solvent model from `read_episol_solvent` (default: read from `sol`).
     """
-    h_O = sol.select_grid('huv atom O')
-    h_H = sol.select_grid('huv atom H')
-    
-    rho_O = 0.03342288177  # molecules/A^3
-    rho_H = 2.0 * rho_O
-    q_O = -0.834
-    q_H = 0.417
-    
-    # Solvent charge density in e/A^3
-    charge_grid = q_O * rho_O * h_O + q_H * rho_H * h_H
+    # Solvent charge density in e/A^3, indexed [x, y, z]
+    charge_grid = solvent_charge_density(sol, solvent)
     
     # Downsample the source grid if requested
     if downsample > 1:
@@ -564,8 +632,16 @@ class RISM_SCF:
     """
     Establish the self-consistent coupling loop between PySCF (QM DFT) and 
     EPISOL (3D-RISM solvent solver) as an object.
+
+    The loop stops when both the change in solvated SCF energy (conv_tol, Hartree) and the
+    largest change in solute charges (conv_tol_charge, e) between cycles fall below their
+    tolerances, or after max_cycles. 3D-RISM is then rerun once with the final charges, so
+    the reported excess chemical potential and the polarized density belong to the same charges.
     """
-    def __init__(self, solute_geometry, gro_path, top_path, scheme='esp', max_cycles=5, basis='6-311++g**', real_space=False, downsample=2):
+    def __init__(self, solute_geometry, gro_path, top_path, scheme='esp', max_cycles=50, basis='6-311++g**',
+                 real_space=False, downsample=2, xc='pbe0', closure='PSE3', temperature=298.0,
+                 solvent='tip3p', gen_idc=True, conv_tol=1e-6, conv_tol_charge=1e-4,
+                 rism_resolution=0.25, rism_err_tol=1e-8, rism_steps=5000):
         self.solute_geometry = solute_geometry
         self.gro_path = gro_path
         self.top_path = top_path
@@ -574,6 +650,18 @@ class RISM_SCF:
         self.basis = basis
         self.real_space = real_space
         self.downsample = downsample
+        self.xc = xc
+        self.closure = closure
+        self.temperature = temperature
+        if solvent.lower() not in SUPPORTED_SOLVENTS:
+            raise ValueError(f"Unsupported solvent '{solvent}'. Supported: {sorted(SUPPORTED_SOLVENTS)}")
+        self.solvent = solvent.lower()
+        self.gen_idc = gen_idc
+        self.conv_tol = conv_tol
+        self.conv_tol_charge = conv_tol_charge
+        self.rism_resolution = rism_resolution
+        self.rism_err_tol = rism_err_tol
+        self.rism_steps = rism_steps
         
         # Results to be populated during run()
         self.E_gas = None
@@ -582,30 +670,62 @@ class RISM_SCF:
         self.E_pol_cost = None
         self.exGF_kj = None
         self.exGF_kcal = None
+        self.excess_kj = None
+        self.excess_kcal = None
         self.dG_solv = None
         self.charges = None
-        
-        # Automatically determine solute_path from top_path
-        top_dir = os.path.dirname(os.path.abspath(top_path))
-        top_base = os.path.basename(top_path)
-        top_prefix = os.path.splitext(top_base)[0]
-        self.solute_path = os.path.join(top_dir, f"idc_{top_prefix}.solute")
+        self.converged = False
+        self.n_cycles = 0
+        self.rism_residual = None
+        self.solvent_model = None
+        # Set in run(): gmxtop2solute and generate-idc.sh write the .solute file to the working directory
+        self.solute_path = None
+
+    def _run_rism(self, gro_path, solute_path, charges, prefix):
+        """Write `charges` into the solute file and run 3D-RISM. Returns the epipy object."""
+        update_solute_charges(solute_path, charges)
+        # Clean up files from the previous run so EPISOL writes to the base prefix
+        workdir = os.path.dirname(solute_path)
+        for file_pattern in [f"{prefix}.ts4s", f"coul_{prefix}.txt", f"huv_{prefix}.txt", f"guv_{prefix}.txt"]:
+            f_path = os.path.join(workdir, file_pattern)
+            if os.path.exists(f_path):
+                os.remove(f_path)
+        sol = epipy(gro_path, solute_path, convert=False, gen_idc=False)
+        if self.solvent_model is not None and sol.solvent_top != SUPPORTED_SOLVENTS[self.solvent]:
+            raise RuntimeError(f"epipy selected solvent file {sol.solvent_top}, expected {SUPPORTED_SOLVENTS[self.solvent]}")
+        sol.err_tol = self.rism_err_tol
+        sol.closure = self.closure
+        sol.T = self.temperature
+        sol.rism(step=self.rism_steps, resolution=self.rism_resolution)
+        sol.kernel()
+        self.rism_residual = read_rism_residual_from_log(f"{prefix}.log")
+        if self.rism_residual is None or self.rism_residual > self.rism_err_tol:
+            print(f"WARNING: 3D-RISM did not reach err_tol={self.rism_err_tol:g} "
+                  f"(last residual {self.rism_residual}); results are not converged.")
+        return sol
 
     def run(self):
         # Unpack parameters for convenience of local variables in the existing workflow
         solute_geometry = self.solute_geometry
-        gro_path = self.gro_path
-        top_path = self.top_path
-        solute_path = self.solute_path
+        gro_path = os.path.abspath(self.gro_path)
+        top_path = os.path.abspath(self.top_path)
         scheme = self.scheme
         max_cycles = self.max_cycles
         real_space = self.real_space
         downsample = self.downsample
 
+        if scheme == 'continuous':
+            raise NotImplementedError(
+                "Scheme 'continuous' is disabled: EPISOL 1.2.6 does not load the .coulomb grid "
+                "('-cmd load:coul' calls a stub, 'load function is not finished'), so the solvent "
+                "would only see the .solute point charges. Use scheme='esp' or 'mulliken'.")
+
         print(f"\n==================================================")
         print(f"Initializing RISM-SCF Solvation Run")
         print(f"  Scheme     : {scheme}")
-        print(f"  Max Cycles : {max_cycles}")
+        print(f"  XC / basis : {self.xc} / {self.basis}")
+        print(f"  Closure    : {self.closure}, T = {self.temperature} K, solvent = {self.solvent}, IDC = {self.gen_idc}")
+        print(f"  Max Cycles : {max_cycles} (conv_tol {self.conv_tol:g} Eh, conv_tol_charge {self.conv_tol_charge:g} e)")
         print(f"==================================================")
 
         # 1. Initial Gas-phase SCF to get initial charges 
@@ -616,7 +736,7 @@ class RISM_SCF:
         mol = gto.M(atom=solute_atoms, basis=self.basis)
 
         mf = scf.RKS(mol)
-        mf.xc = 'pbe0'
+        mf.xc = self.xc
         mf.kernel()
 
         dm_current = mf.make_rdm1()
@@ -633,193 +753,48 @@ class RISM_SCF:
         d = np.zeros(3)
         print("Coordinate alignment shift: d = [0.0, 0.0, 0.0] Angstroms (Direct GROMACS coordinate construction)")
 
-        with open(gro_path, 'r') as f:
-            lines_gro = f.readlines()
-
-        # Parse GROMACS coordinates to print verification
-        R_gro = []
-        natm = mol.natm
-        for i in range(natm):
-            line = lines_gro[2 + i]
-            x_i = float(line[20:28]) * 10.0
-            y_i = float(line[28:36]) * 10.0
-            z_i = float(line[36:44]) * 10.0
-            R_gro.append([x_i, y_i, z_i])
-        R_gro = np.array(R_gro)
-
-        # Print coordinate comparison to show 100% exact matching
-        print("\n=== COORDINATE ALIGNMENT CHECK (PySCF vs. GROMACS) ===")
-        print(f"{'Atom':<6}{'Symbol':<8}{'Aligned PySCF (A)':<30}{'GROMACS (A)':<30}{'Deviation (A)':<15}")
-        for i in range(natm):
-            symbol = mol.atom_symbol(i)
-            pos = mol.atom_coord(i) * lib.param.BOHR
-            print(f"{i+1:<6}{symbol:<8}"
-                  f"[{pos[0]:8.4f}, {pos[1]:8.4f}, {pos[2]:8.4f}]   "
-                  f"[{R_gro[i][0]:8.4f}, {R_gro[i][1]:8.4f}, {R_gro[i][2]:8.4f}]   "
-                  f"{0.0:8.5f}")
-        print("Maximum Coordinate Deviation: 0.00000 Angstroms")
-        print("Coordinate alignment check PASSED (orientations match correctly by construction).\n")
-
         prefix = os.path.splitext(os.path.basename(gro_path))[0]
-        # Clean up old calculation files to prevent EPISOL from incrementing file suffixes
-        for file_pattern in [f"{prefix}.ts4s", f"coul_{prefix}.txt", f"huv_{prefix}.txt", f"guv_{prefix}.txt"]:
-            f_path = os.path.join(os.path.dirname(solute_path), file_pattern)
-            if os.path.exists(f_path):
-                try:
-                    os.remove(f_path)
-                except OSError:
-                    pass
 
-        # 2. Create the initial solute topology file from GROMACS
+        # 2. Create the solute topology file from GROMACS (written to the working directory)
         print("\n[Step 2] Initializing 3D-RISM Topology via EPISOL...")
-        sol = epipy(gro_path, top_path, convert=True, gen_idc=True)
-        sol.err_tol = 1e-8
-        sol.rism(step=10, resolution=0.5)  # Quick run to generate file
-        sol.kernel()
-
-        # Update the newly generated solute file with initial gas phase charges
-        update_solute_charges(solute_path, charges)
+        sol = epipy(gro_path, top_path, convert=True, gen_idc=self.gen_idc)
+        solute_path = os.path.abspath(sol.solute_top)
+        self.solute_path = solute_path
+        if not os.path.exists(solute_path):
+            raise FileNotFoundError(f"EPISOL did not write the solute file {solute_path}")
+        if sol.solvent_top != SUPPORTED_SOLVENTS[self.solvent]:
+            raise RuntimeError(f"epipy selected solvent file {sol.solvent_top}, expected {SUPPORTED_SOLVENTS[self.solvent]}")
+        solvent = read_episol_solvent(sol.solvent_path + sol.solvent_top)
+        self.solvent_model = solvent
+        print(f"Solute file: {solute_path}")
+        print(f"Solvent file: {solvent['file']}")
+        print("  sites: " + ", ".join(f"{s['name']} q={s['charge']:+.4f} x{s['multiplicity']}" for s in solvent['sites'])
+              + f"; density {solvent['density']:.8f} molecules/A^3")
 
         # 3. Loop over the 3D-RISM-SCF cycle
         E_tot = None
+        E_prev = None
         E_list = []
         cycle_list = [] 
+        self.converged = False
         for cycle in range(1, max_cycles + 1):
             cycle_list.append(cycle)
             print(f"\n--- RISM-SCF Cycle {cycle} ---")
 
             # A. Run 3D-RISM with the current charges
             print("Running 3D-RISM solver (EPISOL)...")
-            prefix = os.path.splitext(os.path.basename(gro_path))[0]
-            # Clean up files from previous cycle so EPISOL writes to the base prefix.ts4s
-            for file_pattern in [f"{prefix}.ts4s", f"coul_{prefix}.txt", f"huv_{prefix}.txt"]:
-                f_path = os.path.join(os.path.dirname(solute_path), file_pattern)
-                if os.path.exists(f_path):
-                    try:
-                        os.remove(f_path)
-                    except OSError:
-                        pass
-            sol = epipy(gro_path, solute_path, convert=False, gen_idc=False)
-            sol.err_tol = 1e-8
-            sol.rism(step=5000, resolution=0.25)
+            sol = self._run_rism(gro_path, solute_path, charges, prefix)
 
-            if scheme in ['continuous']:
-                print("Calculating continuous solute potential on EPISOL grid...")
-                nx, ny, nz = int(sol.grid[0]), int(sol.grid[1]), int(sol.grid[2])
-                resolution = sol.resolution  # in Angstroms
-                
-                # 1. Get EPISOL grid coordinates
-                x_coord = np.arange(nx) * resolution
-                y_coord = np.arange(ny) * resolution
-                z_coord = np.arange(nz) * resolution
-                
-                # Grid points in Angstroms (order of iz, iy, ix)
-                Z, Y, X = np.meshgrid(z_coord, y_coord, x_coord, indexing='ij')
-                grid_points_ang = np.stack([X, Y, Z], axis=-1)
-                grid_points_flat = grid_points_ang.reshape(-1, 3)
-                
-                # Align coordinate systems: shift EPISOL grid to PySCF coordinate system
-                grid_points_flat_pyscf = grid_points_flat - d
-                
-                # Convert to Bohr for PySCF
-                grid_points_bohr = grid_points_flat_pyscf / lib.param.BOHR
-                
-                # 2. Use fakemol to get electronic potential V^e
-                print("Evaluating electronic electrostatic potential on grid...")
-                V_elec = np.zeros(len(grid_points_bohr))
-                chunk_size = 10000
-                for i in range(0, len(grid_points_bohr), chunk_size):
-                    chunk_points = grid_points_bohr[i:i+chunk_size]
-                    fakemol = gto.fakemol_for_charges(chunk_points)
-                    ao_ao_p = df.incore.aux_e2(mol, fakemol)
-                    V_elec[i:i+chunk_size] = -np.einsum('ijp,ij->p', ao_ao_p, dm_current)
-                
-                # 3. Add nuclear potential correction V^{n-e} = Z_alpha - Q_alpha
-                print("Calculating nuclear potential correction...")
-                V_nuc_corr = np.zeros(len(grid_points_bohr))
-                for a in range(mol.natm):
-                    R_a = mol.atom_coord(a)  # in Bohr
-                    Z_a = mol.atom_charge(a)
-                    Q_a = charges[a]
-                    diff_charge = Z_a - Q_a
-                    dists = np.linalg.norm(grid_points_bohr - R_a, axis=1)
-                    dists = np.where(dists < 1e-8, 1e-8, dists)
-                    V_nuc_corr += diff_charge / dists
-                
-                # Total potential in Hartree
-                V_add = V_elec + V_nuc_corr
-                
-                # Convert to EPISOL units (kJ/mol/e): 1 Hartree/e = 2625.5002 kJ/mol/e
-                V_add_episol = V_add * 2625.5002
-                
-                # Reshape to (nz, ny, nx)
-                V_add_reshaped = V_add_episol.reshape(nz, ny, nx)
-                
-                # Write to prefix.coulomb
-                coulomb_file = os.path.join(os.path.dirname(solute_path), f"{prefix}.coulomb")
-                print(f"Writing potential correction grid to {coulomb_file}...")
-                with open(coulomb_file, 'w') as f:
-                    for val in V_add_reshaped.ravel():
-                        f.write(f"{val:.10e}\n")
-                
-                # Prepend command line options to sol.rism_args
-                sol.rism_args = f" -i {prefix} -cmd load:coul"
-
-            sol.kernel()
-
-            # B. Extract potential grid
-            if real_space:
-                # We do not need the full 3D FFT potential grid for SCF calculations in real space
-                # but we compute it to generate the plots at the end of the run
-                if cycle == max_cycles:
-                    print("Computing solvent reaction field potential grid via FFT (for plotting)...")
-                    pot_grid_solvent = compute_solvent_potential_grid_fft(sol)
-                    pot_grid = pot_grid_solvent.transpose(2, 1, 0)
-                else:
-                    pot_grid = np.zeros((10, 10, 10))  # dummy
-                resolution = sol.resolution
-                nx, ny, nz = pot_grid.shape
-            else:
-                print("Computing solvent reaction field potential grid via FFT...")
-                pot_grid_solvent = compute_solvent_potential_grid_fft(sol)
-                pot_grid = pot_grid_solvent.transpose(2, 1, 0)
-                resolution = sol.resolution
-                nx, ny, nz = pot_grid.shape
-
-            # Construct grid coordinates
-            x = np.arange(nx) * resolution
-            y = np.arange(ny) * resolution
-            z = np.arange(nz) * resolution
-
-            if scheme in ['continuous']:
-                # Scheme I: Calculate continuous potential integration
-                print("Integrating solvent potential over atom-centered grid (Continuous/Density)...")
-                if real_space:
-                    delta_F_solv = continous_solute_charge_density(mol, pot_grid, x, y, z, d, real_space_sol=sol, downsample=downsample)
-                    nuc_coords_ang = mol.atom_coords() * lib.param.BOHR
-                    nuc_coords_ang_shifted = nuc_coords_ang + d
-                    pot_at_nuclei_kj = compute_solvent_potential_at_coords_real_space(sol, nuc_coords_ang_shifted, d=None, downsample=1)
-                    pot_at_nuclei = pot_at_nuclei_kj / 2625.5002
-                else:
-                    delta_F_solv = continous_solute_charge_density(mol, pot_grid, x, y, z, d)
-                    # Interpolate potential at nuclear positions (for energy correction)
-                    pot_interpolator = RegularGridInterpolator((x, y, z), pot_grid, bounds_error=False, fill_value=0.0)
-                    nuc_coords_ang = mol.atom_coords() * lib.param.BOHR
-                    nuc_coords_ang_shifted = nuc_coords_ang + d
-                    pot_at_nuclei = pot_interpolator(nuc_coords_ang_shifted) / 2625.5002
-                
-                nuc_charges = mol.atom_charges()
-                E_nuc_solv = np.sum(nuc_charges * pot_at_nuclei)
-
-            elif scheme == 'esp':
+            # B. Solvent potential and its Fock-matrix contribution
+            if scheme == 'esp':
                 # Scheme II: Add density-derivative contribution
                 print("Computing solvent reaction field potential at nuclei...")
                 if real_space:
                     nuc_coords_ang = mol.atom_coords() * lib.param.BOHR
-                    pot_at_nuclei_kj = compute_solvent_potential_at_coords_real_space(sol, nuc_coords_ang + d, d=None, downsample=1)
+                    pot_at_nuclei_kj = compute_solvent_potential_at_coords_real_space(sol, nuc_coords_ang + d, d=None, downsample=1, solvent=solvent)
                 else:
-                    pot_at_nuclei_kj = compute_solvent_potential_at_nuclei(sol, mol, d)
-                pot_at_nuclei = pot_at_nuclei_kj / 2625.5002
+                    pot_at_nuclei_kj = compute_solvent_potential_at_nuclei(sol, mol, d, solvent=solvent)
+                pot_at_nuclei = pot_at_nuclei_kj / HARTREE_TO_KJ
                 
                 print("Computing density-derivative contribution (Polarization back-reaction)...")
                 delta_F_solv = compute_fock_derivative(mol, pot_at_nuclei)
@@ -828,8 +803,8 @@ class RISM_SCF:
             elif scheme == 'mulliken':
                 # Scheme III: Mulliken Charge Fitting
                 print("Computing solvent reaction field potential at nuclei...")
-                pot_at_nuclei_kj = compute_solvent_potential_at_nuclei(sol, mol, d)
-                pot_at_nuclei = pot_at_nuclei_kj / 2625.5002
+                pot_at_nuclei_kj = compute_solvent_potential_at_nuclei(sol, mol, d, solvent=solvent)
+                pot_at_nuclei = pot_at_nuclei_kj / HARTREE_TO_KJ
                 
                 print("Computing Mulliken charge fitting Fock contribution...")
                 s_matrix = mol.intor('int1e_ovlp')
@@ -841,7 +816,7 @@ class RISM_SCF:
 
             # Setup PySCF DFT in solvent field
             mf_solv = scf.RKS(mol)
-            mf_solv.xc = 'pbe0'
+            mf_solv.xc = self.xc
 
             # Override get_hcore to inject the solvent potential matrix (delta_F_solv)
             original_get_hcore = mf_solv.get_hcore
@@ -857,8 +832,10 @@ class RISM_SCF:
 
             # Run SCF in the solvent field
             print("Running PySCF DFT in solvent field...")
-            E_tot = mf_solv.kernel()
-            print(f"Total energy in solvent (Cycle {cycle}): {E_tot:.6f} Hartree")
+            E_tot = mf_solv.kernel(dm0=dm_current)
+            if not mf_solv.converged:
+                print(f"WARNING: PySCF SCF in the solvent field did not converge in cycle {cycle}.")
+            print(f"Total energy in solvent (Cycle {cycle}): {E_tot:.8f} Hartree")
             E_list.append(E_tot)
 
             # Update solute charges using the selected scheme from the new density matrix
@@ -869,13 +846,33 @@ class RISM_SCF:
             else:
                 charges_new = fit_esp_charges(mol, dm_current)
 
+            dE = abs(E_tot - E_prev) if E_prev is not None else np.inf
+            dq = np.max(np.abs(np.asarray(charges_new) - np.asarray(charges)))
             charges = charges_new
+            E_prev = E_tot
+            self.n_cycles = cycle
             if scheme == 'mulliken':
                 print(f"Updated Mulliken charges (Cycle {cycle}):")
             else:
                 print(f"Updated ESP-fitted charges (Cycle {cycle}):")
             print(charges)
-            update_solute_charges(solute_path, charges)
+            print(f"Cycle {cycle}: |dE| = {dE:.3e} Eh, max|dq| = {dq:.3e} e")
+            if dE < self.conv_tol and dq < self.conv_tol_charge:
+                self.converged = True
+                print(f"RISM-SCF converged in {cycle} cycles.")
+                break
+
+        if not self.converged:
+            print(f"WARNING: RISM-SCF did not converge in {max_cycles} cycles "
+                  f"(last |dE| = {dE:.3e} Eh, max|dq| = {dq:.3e} e).")
+
+        # 4. Final 3D-RISM with the final charges, so exGF belongs to the same charges as dm_current
+        print("\n--- Final 3D-RISM with the final charges ---")
+        sol = self._run_rism(gro_path, solute_path, charges, prefix)
+        print("Computing solvent reaction field potential grid via FFT (for plotting)...")
+        pot_grid = compute_solvent_potential_grid_fft(sol, solvent=solvent)  # indexed [x, y, z]
+        resolution = sol.resolution
+        nx, ny, nz = pot_grid.shape
         
         # 1. Calculate the polarized solute internal energy (gas-phase energy evaluated with final density matrix)
         E_solute_polarized = mf.energy_tot(dm=dm_current)
@@ -886,7 +883,8 @@ class RISM_SCF:
         exGF_kj, HNC_kj = extract_free_energies_from_log(log_path)
         
         print(f"\n==================================================")
-        print(f"RISM-SCF Calculation Completed Successfully")
+        print(f"RISM-SCF Calculation Completed ({'converged' if self.converged else 'NOT CONVERGED'} after {self.n_cycles} cycles)")
+        print(f"  Final 3D-RISM residual   : {self.rism_residual}")
         print(f"  Final solvated SCF Energy: {E_tot:.6f} Hartree")
         print(f"  Final solute charges     : {charges}")
         print(f"--------------------------------------------------")
@@ -900,9 +898,9 @@ class RISM_SCF:
             HNC_kcal = HNC_kj / 4.184
             dG_HNC_kcal = E_pol_cost + HNC_kcal
             print(f"    3D-RISM Excess Free Energy (GF) : {exGF_kcal:.3f} kcal/mol ({exGF_kj:.3f} kJ/mol)")
-            print(f"    3D-RISM Excess Free Energy (HNC): {HNC_kcal:.3f} kcal/mol ({HNC_kj:.3f} kJ/mol)")
+            print(f"    3D-RISM Excess Free Energy ({self.closure} closure): {HNC_kcal:.3f} kcal/mol ({HNC_kj:.3f} kJ/mol)")
             print(f"    Net Hydration Free Energy (GF)  : {dG_solv_kcal:.3f} kcal/mol ({dG_solv_kcal*4.184:.3f} kJ/mol)")
-            print(f"    Net Hydration Free Energy (HNC) : {dG_HNC_kcal:.3f} kcal/mol ({dG_HNC_kcal*4.184:.3f} kJ/mol)")
+            print(f"    Net Hydration Free Energy ({self.closure} closure): {dG_HNC_kcal:.3f} kcal/mol ({dG_HNC_kcal*4.184:.3f} kJ/mol)")
         else:
             print(f"    3D-RISM Excess Free Energy      : N/A (log file not found or could not be parsed)")
         print(f"==================================================")
@@ -914,13 +912,7 @@ class RISM_SCF:
         #print(f"Carbonyl Oxygen (Atom 2) coordinates: [{R_o2[0]:.4f}, {R_o2[1]:.4f}, {R_o2[2]:.4f}] Angstroms")
         
         # Reconstruct solvent charge density grid from huv
-        h_O = sol.select_grid('huv atom O')
-        h_H = sol.select_grid('huv atom H')
-        rho_O = 0.03342288177  # molecules/A^3
-        rho_H = 2.0 * rho_O
-        q_O = -0.834
-        q_H = 0.417
-        charge_grid = q_O * rho_O * h_O + q_H * rho_H * h_H
+        charge_grid = solvent_charge_density(sol, solvent)  # indexed [x, y, z]
         
         # Get grid sizes and resolution
         nx, ny, nz = pot_grid.shape
@@ -970,6 +962,9 @@ class RISM_SCF:
         self.exGF_kj = exGF_kj
         self.exGF_kcal = exGF_kj / 4.184 if exGF_kj is not None else None
         self.dG_solv = dG_solv_kcal / 627.509 if exGF_kj is not None else None
+        self.excess_kj = HNC_kj
+        self.excess_kcal = HNC_kj / 4.184 if HNC_kj is not None else None
+        self.dG_solv_closure = dG_HNC_kcal / 627.509 if HNC_kj is not None else None
         self.charges = charges
 
         # Save energy convergence plot non-blockingly
@@ -993,7 +988,7 @@ class RISM_SCF:
             plot_potential_comparison_2d(mol, dm_current, pot_grid, resolution, iz_plane, filename=f"{prefix}_potential_comparison.png")
             
             # Save 2D Charge Comparison Plot
-            plot_charge_comparison_2d(mol, dm_current, sol, resolution, iz_plane, filename=f"{prefix}_charge_comparison.png")
+            plot_charge_comparison_2d(mol, dm_current, sol, resolution, iz_plane, filename=f"{prefix}_charge_comparison.png", solvent=solvent)
         except Exception as e:
             print(f"Warning: Could not generate 2D plots: {e}")
 
@@ -1096,21 +1091,15 @@ def plot_potential_comparison_2d(mol, dm, pot_grid, resolution, iz_plane, filena
     plt.close()
     print(f"Saved 2D electrostatic potential comparison plot to: {filename}")
 
-def plot_charge_comparison_2d(mol, dm, sol, resolution, iz_plane, filename='charge_comparison_2d.png'):
+def plot_charge_comparison_2d(mol, dm, sol, resolution, iz_plane, filename='charge_comparison_2d.png', solvent=None):
     """
     Plot a side-by-side 2D contour plot comparing the solvent charge density (left)
     and the solute charge density (right) at the molecular plane.
     """
     import matplotlib.pyplot as plt
     
-    # 1. Reconstruct solvent charge density grid from huv
-    h_O = sol.select_grid('huv atom O')
-    h_H = sol.select_grid('huv atom H')
-    rho_O = 0.03342288177  # molecules/A^3
-    rho_H = 2.0 * rho_O
-    q_O = -0.834
-    q_H = 0.417
-    charge_grid = q_O * rho_O * h_O + q_H * rho_H * h_H
+    # 1. Reconstruct solvent charge density grid from huv, indexed [x, y, z]
+    charge_grid = solvent_charge_density(sol, solvent)
     
     nx, ny, nz = charge_grid.shape
     x = np.arange(nx) * resolution
@@ -1195,11 +1184,12 @@ def plot_charge_comparison_2d(mol, dm, sol, resolution, iz_plane, filename='char
     plt.close()
     print(f"Saved 2D charge density comparison plot to: {filename}")
 
-def run_rism_scf(solute_geometry, gro_path, top_path, scheme='esp', max_cycles=5, basis='6-311++g**', real_space=False, downsample=2):
+def run_rism_scf(solute_geometry, gro_path, top_path, scheme='esp', max_cycles=50, basis='6-311++g**', real_space=False, downsample=2, **kwargs):
     """
     Backward-compatible wrapper function that instantiates the RISM_SCF class and runs it.
+    Extra keyword arguments (xc, closure, temperature, solvent, gen_idc, conv_tol, ...) go to RISM_SCF.
     """
-    solver = RISM_SCF(solute_geometry, gro_path, top_path, scheme=scheme, max_cycles=max_cycles, basis=basis, real_space=real_space, downsample=downsample)
+    solver = RISM_SCF(solute_geometry, gro_path, top_path, scheme=scheme, max_cycles=max_cycles, basis=basis, real_space=real_space, downsample=downsample, **kwargs)
     solver.run()
     return solver.E_tot, solver.charges, solver.dG_solv
 
@@ -1212,10 +1202,17 @@ if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description='Run 3D-RISM-SCF calculations.')
     parser.main_group = parser.add_mutually_exclusive_group()
-    parser.main_group.add_argument('--solute-charge-density', action='store_true', help='Run Scheme I: Continuous solute charge density (without Fock derivative)')
+    parser.main_group.add_argument('--solute-charge-density', action='store_true', help='Scheme I: continuous solute charge density (disabled: EPISOL cannot load the potential)')
     parser.main_group.add_argument('--esp-charge-fitting', action='store_true', help='Run Scheme II: ESP charge fitting (with Fock derivative)')
     parser.main_group.add_argument('--mulliken-charge-fitting', action='store_true', help='Run Scheme III: Mulliken charge fitting')
-    parser.add_argument('--max-cycles', type=int, default=5, help='Maximum number of RISM-SCF cycles (default: 5)')
+    parser.add_argument('--max-cycles', type=int, default=50, help='Maximum number of RISM-SCF cycles (default: 50)')
+    parser.add_argument('--xc', type=str, default='pbe0', help="Exchange-correlation functional for PySCF (default: 'pbe0')")
+    parser.add_argument('--closure', type=str, default='PSE3', help="3D-RISM closure for EPISOL, e.g. KH, HNC, PSE3 (default: 'PSE3')")
+    parser.add_argument('--temperature', type=float, default=298.0, help='Solvent temperature in K (default: 298)')
+    parser.add_argument('--solvent', type=str, default='tip3p', choices=sorted(SUPPORTED_SOLVENTS), help="Solvent model (default: 'tip3p')")
+    parser.add_argument('--no-idc', action='store_true', help='Do not apply the ion-dipole correction (IDC) to the solute file')
+    parser.add_argument('--conv-tol', type=float, default=1e-6, help='RISM-SCF energy convergence threshold in Hartree (default: 1e-6)')
+    parser.add_argument('--conv-tol-charge', type=float, default=1e-4, help='RISM-SCF charge convergence threshold in e (default: 1e-4)')
     parser.add_argument('--basis', type=str, default='6-311++g**', help="Basis set for PySCF (default: '6-311++g**')")
     parser.add_argument('--real-space', action='store_true', help='Use direct real-space Coulomb summation instead of FFT')
     parser.add_argument('--downsample', type=int, default=2, help='Downsampling factor for source grid in real-space potential (default: 2)')
@@ -1235,5 +1232,8 @@ if __name__ == "__main__":
         scheme = 'esp'
 
     # Run the main RISM-SCF workflow using the parsed max_cycles
-    run_rism_scf(sdf_path, gro_path, top_path, scheme=scheme, max_cycles=args.max_cycles, basis=args.basis, real_space=args.real_space, downsample=args.downsample)
+    run_rism_scf(sdf_path, gro_path, top_path, scheme=scheme, max_cycles=args.max_cycles, basis=args.basis,
+                 real_space=args.real_space, downsample=args.downsample, xc=args.xc, closure=args.closure,
+                 temperature=args.temperature, solvent=args.solvent, gen_idc=not args.no_idc,
+                 conv_tol=args.conv_tol, conv_tol_charge=args.conv_tol_charge)
     
