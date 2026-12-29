@@ -25,6 +25,11 @@ CASES = {
     'water_L30_augqz':  dict(gro='water.gro', top='water.top', box=30.0, basis='aug-cc-pvqz'),
     'methane_L30_augtz': dict(gro='methane.gro', top='methane.top', box=30.0, basis='aug-cc-pvtz'),
     'acetic_L30_augtz': dict(gro='CH3COOH.gro', top='acid.top', box=30.0, basis='aug-cc-pvtz'),
+    # full back-coupling (solvent potential as a one-electron operator)
+    'water_L30_augqz_full':   dict(gro='water.gro', top='water.top', box=30.0, basis='aug-cc-pvqz', backcoupling='full'),
+    'water_L30_full':         dict(gro='water.gro', top='water.top', box=30.0, backcoupling='full'),
+    'methane_L30_augtz_full': dict(gro='methane.gro', top='methane.top', box=30.0, basis='aug-cc-pvtz', backcoupling='full'),
+    'acetic_L30_augtz_full':  dict(gro='CH3COOH.gro', top='acid.top', box=30.0, basis='aug-cc-pvtz', backcoupling='full', max_cycles=100),
     'water_L30_mulliken_631gs': dict(gro='water.gro', top='water.top', box=30.0, scheme='mulliken', basis='6-31g*', max_cycles=30),
 }
 
@@ -40,7 +45,19 @@ res = dict(settings=kw, converged=s.converged, cycles=s.n_cycles, rism_residual=
            E_gas=s.E_gas, E_tot=s.E_tot, E_pol_kcal=s.E_pol_cost, exGF_kcal=s.exGF_kcal, excess_kcal=s.excess_kcal,
            dG_GF_kcal=None if s.dG_solv is None else s.dG_solv * 627.509,
            dG_closure_kcal=None if s.dG_solv_closure is None else s.dG_solv_closure * 627.509,
-           charges=[float(q) for q in s.charges], E_list=[float(e) for e in s.E_list])
+           charges=[float(q) for q in s.charges], E_list=[float(e) for e in s.E_list],
+           charges_gas=[float(q) for q in s.charges_gas],
+           exGF_gas_charges_kcal=s.exGF_gas_charges_kcal, excess_gas_charges_kcal=s.excess_gas_charges_kcal)
+import numpy as np
+from pyscf import lib
+R = s.mol.atom_coords() * lib.param.BOHR                      # Angstrom
+EA_TO_DEBYE = 4.80320
+def qdip(q):
+    return (np.asarray(q)[:, None] * R).sum(0) * EA_TO_DEBYE
+res['dipole_gas_density_D'] = s.mf_gas.dip_moment(dm=s.mf_gas.make_rdm1(), verbose=0).tolist()
+res['dipole_solv_density_D'] = s.mf_gas.dip_moment(dm=s.dm, verbose=0).tolist()
+res['dipole_gas_esp_D'] = qdip(s.charges_gas).tolist()
+res['dipole_solv_esp_D'] = qdip(s.charges).tolist()
 json.dump(res, open('result.json', 'w'), indent=1)
 '''.replace('ROOT', repr(ROOT))
 

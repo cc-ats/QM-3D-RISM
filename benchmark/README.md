@@ -49,3 +49,63 @@ Reading of the results:
 - The split between E_pol and Δμ differs by about 1.5 kcal/mol for water and about 2 for acetic acid, where ΔG differs by 0.7.
   A likely cause is that the solvent sees ESP point charges here but the full continuous density in QE; this is untested.
 - 6-311++G** is not converged for this purpose (1.8 kcal/mol off for water).
+
+## Why E_pol and Δμ split differently (2026-12-22)
+
+Tools: `esp_nearfield.py` (first-order Δμ change from point charges vs density), `coupling_test.py` (same fixed solvent,
+ESP vs full one-electron coupling), `hybrid_scf.py` (self-consistent loop with full coupling), `qe_dipole.py` and
+`qe_dipoles.sh` (QE dipoles from pp.x cubes). Water, aug-cc-pVQZ, 30 Å, PBE, KH.
+
+| Water | Gas dipole (D) | Solvated dipole (D) | E_pol | Δμ(KH) | ΔG(KH) |
+| --- | --- | --- | --- | --- | --- |
+| QE | 1.820 | 2.398 | 1.88 | -3.25 | -1.37 |
+| This code, ESP scheme | 1.794 | 2.637 | 3.40 | -4.76 | -1.36 |
+| Hybrid: solvent sees ESP charges, electrons feel full V(r) | 1.794 | 2.473 | 2.43 | -3.61 | -1.18 |
+
+- Gas-phase dipoles agree (1.5%); the ESP scheme over-polarizes (induced 0.84 D vs QE 0.58 D).
+- Fixed solvent, coupling only: ESP derivative coupling 2.637 D / E_pol 3.40 vs full one-electron coupling 2.515 D / 2.75.
+  Checks: the fixed-field ESP SCF reproduces the converged run exactly; FFT vs direct V at the nuclei differ by ≤0.04 kcal/mol/e.
+- Self-consistent full coupling (hybrid) closes most of the gap: dipole 0.07 D from QE (was 0.24), E_pol 0.55 (was 1.52),
+  Δμ 0.36 (was 1.51). ΔG moves 0.18 away from QE, so the earlier exact ΔG match was partly cancellation.
+- Point charges vs full density on the solvent side (first order, fixed solvent): Δμ changes by -0.47 (water) and +0.68
+  (acetic acid). This does not explain the water gap (wrong sign).
+- QE `smear3d` only splits the potential into short/long range: smear3d 1.0 vs 2.0 bohr gives identical results (water, 20 Å).
+- Methane: no polarization in either code; Δμ differs by 0.2 (LJ/cavity part).
+- QE cannot run a frozen gas-density 3D-RISM without patching: `esol` is printed only after the SCF converges.
+- Untested: what causes the remaining 0.36 Δμ gap and 0.07 D (pseudopotential vs all-electron, LJ cutoff 1 nm vs 5σ, grids).
+- Near-field test on the hybrid (full back-coupling) state, aug-cc-pVQZ (`esp_nearfield.py --state full`; the density is
+  rebuilt in the hybrid's final solvent field, dipole 2.4732 D = the loop's 2.4732 D): replacing the ESP charges by the full
+  density on the solvent side changes Δμ by only -0.07 kcal/mol (converged for cutoffs 7-9 Å; it is -0.44 for the gas density).
+  First-order prediction for a full scheme I: Δμ ≈ -3.68, ΔG ≈ -1.25 (QE -3.25, -1.37). So scheme I would add little
+  beyond the back-coupling; the remaining ~0.4-0.5 kcal/mol in Δμ and E_pol comes from something else (untested).
+- Acetic acid (aug-cc-pVTZ, ESP scheme; energy oscillates at 1.6e-5 Eh after 50 cycles, charges converged): gas dipole
+  1.924 D vs QE 1.950; solvated 3.001 vs QE 2.696; induced 1.08 vs 0.75 D (44% more, as for water, 45%).
+
+## Full back-coupling (branch `feat/full-backcoupling`, 2026-12-28)
+
+`RISM_SCF(..., scheme='esp', backcoupling='full')` (CLI `--backcoupling full`): the solvent still sees ESP charges, but
+its potential V(r) acts on the electrons as a one-electron operator on PySCF's DFT grid (level 4) and on the nuclei as
+Σ Z_A V(R_A). Tests: `tests/test_backcoupling.py` (constant potential → -cS and zero energy shift; linear potential →
+dipole integrals to 2.5e-9 Eh; real solvent: V at the nuclei matches the direct sum to 0.7 kJ/mol/e after the FFT offset).
+Raw results: `benchmark/results/full_backcoupling/`. 30 Å, PBE, TIP3P, KH, DRISM, 298 K; kcal/mol.
+
+| System | Code | Cycles | E_pol | Δμ(KH) | Δμ(GF) | ΔG(KH) | ΔG(GF) | Solvated dipole (D) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Water | QE | - | 1.88 | -3.25 | -5.27 | -1.37 | -3.39 | 2.398 |
+| Water aug-cc-pVQZ | ESP back-coupling | 14 | 3.40 | -4.76 | -6.79 | -1.36 | -3.39 | 2.637 |
+| Water aug-cc-pVQZ | full back-coupling | 9 | 2.43 | -3.61 | -5.62 | -1.18 | -3.18 | 2.473 |
+| Acetic acid | QE | - | 2.12 | 2.41 | -2.43 | 4.53 | -0.31 | 2.696 |
+| Acetic acid aug-cc-pVTZ | ESP back-coupling | 50 (not conv.) | 4.03 | -0.21 | -5.09 | 3.82 | -1.06 | 3.001 |
+| Acetic acid aug-cc-pVTZ | full back-coupling | 10 | 3.01 | 1.10 | -3.75 | 4.11 | -0.74 | 2.888 |
+| Methane | QE | - | 0.01 | 9.20 | 6.30 | 9.22 | 6.31 | 0 |
+| Methane aug-cc-pVTZ | full back-coupling | 4 | 0.01 | 9.42 | 6.56 | 9.43 | 6.58 | 0 |
+
+- The water aug-cc-pVQZ run reproduces `hybrid_scf.py` exactly (2.473 D, E_pol 2.43, Δμ -3.61).
+- Full back-coupling moves E_pol and Δμ toward QE for both polar molecules (water E_pol gap 1.52 → 0.55, Δμ 1.51 → 0.36;
+  acetic acid E_pol 1.91 → 0.89, Δμ 2.62 → 1.31) and converges acetic acid in 10 cycles instead of not converging in 50.
+- ΔG(KH) vs QE: water +0.19 (was +0.01), acetic acid -0.42 (was -0.71), methane +0.21 (unchanged).
+- Water with 6-311++G**: E_pol 2.12, Δμ -5.12, ΔG -3.01; its gas dipole is 2.12 D (vs 1.79 at aug-cc-pVQZ), so this basis is unsuitable.
+- Remaining gaps (untested causes): methane's 0.2 kcal/mol in Δμ is a non-electrostatic baseline (LJ cutoff, grids,
+  cavity); the polar molecules keep 0.5-0.9 too much E_pol and 0.4-1.3 too negative Δμ.
+- The mixed scheme (ESP charges for the solvent, full V for the electrons) is not variational: ΔG = E_pol + Δμ is
+  evaluated as before, but the SCF energy is not stationary with respect to this functional. Forces would need care.

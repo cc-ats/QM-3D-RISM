@@ -511,6 +511,51 @@ def compute_solvent_potential_at_coords_real_space(sol, target_coords_ang, d=Non
         
     return pot_target * 1389.35485  # convert to kJ/mol/e
 
+class SolventPotentialOperator:
+    """
+    Full back-coupling (QE-like): the solvent electrostatic potential V(r) acts on the solute electrons as a
+    one-electron operator, F_uv += -int V(r) chi_u(r) chi_v(r) dr, and on the nuclei as sum_A Z_A V(R_A).
+
+    V(r) is the periodic FFT potential of the solvent charge density (compute_solvent_potential_grid_fft),
+    interpolated (trilinear, periodic) onto PySCF's DFT integration grid. Its G=0 offset is undefined, which only
+    shifts the energy by Q * const; the solute must therefore be neutral.
+    AO values on the grid are computed once and reused every cycle.
+    """
+
+    def __init__(self, mol, grid_level=4, block=20000):
+        if mol.charge != 0:
+            raise ValueError("Full back-coupling needs a neutral solute (the FFT potential has no defined G=0 term).")
+        self.mol = mol
+        self.grids = dft.gen_grid.Grids(mol)
+        self.grids.level = grid_level
+        self.grids.build()
+        self.coords_ang = self.grids.coords * lib.param.BOHR
+        self.block = block
+        self.ao = [dft.numint.eval_ao(mol, self.grids.coords[i:i + block])
+                   for i in range(0, len(self.grids.coords), block)]
+
+    @staticmethod
+    def _periodic_interpolator(V, resolution):
+        Vp = np.pad(V, ((0, 1), (0, 1), (0, 1)), mode='wrap')
+        axes = [np.arange(n + 1) * resolution for n in V.shape]
+        L = np.array(V.shape) * resolution
+        f = RegularGridInterpolator(axes, Vp)
+        return lambda x: f(np.mod(x, L))
+
+    def build(self, sol, solvent=None):
+        """Return (Fock term in Hartree, nuclear-solvent energy in Hartree, V at the nuclei in Hartree/e)."""
+        V = compute_solvent_potential_grid_fft(sol, solvent=solvent) / HARTREE_TO_KJ   # [x, y, z]
+        interp = self._periodic_interpolator(V, sol.resolution)
+        wv = self.grids.weights * interp(self.coords_ang)
+        nao = self.mol.nao
+        F = np.zeros((nao, nao))
+        for k, ao in enumerate(self.ao):
+            sl = slice(k * self.block, k * self.block + ao.shape[0])
+            F -= lib.einsum('p,pi,pj->ij', wv[sl], ao, ao)
+        V_nuc = interp(self.mol.atom_coords() * lib.param.BOHR)
+        return F, float(self.mol.atom_charges() @ V_nuc), V_nuc
+
+
 def compute_fock_derivative(mol, pot_at_nuclei):
     """
     Scheme IIB: Compute Fock Derivative (Solvent -> Solute)
@@ -641,7 +686,7 @@ class RISM_SCF:
     def __init__(self, solute_geometry, gro_path, top_path, scheme='esp', max_cycles=50, basis='6-311++g**',
                  real_space=False, downsample=2, xc='pbe0', closure='PSE3', temperature=298.0,
                  solvent='tip3p', gen_idc=True, conv_tol=1e-6, conv_tol_charge=1e-4,
-                 rism_resolution=0.25, rism_err_tol=1e-8, rism_steps=5000):
+                 rism_resolution=0.25, rism_err_tol=1e-8, rism_steps=5000, backcoupling='esp'):
         self.solute_geometry = solute_geometry
         self.gro_path = gro_path
         self.top_path = top_path
@@ -662,12 +707,24 @@ class RISM_SCF:
         self.rism_resolution = rism_resolution
         self.rism_err_tol = rism_err_tol
         self.rism_steps = rism_steps
+        # How the solvent acts back on the electrons in scheme II:
+        #   'esp'  : through the ESP-charge derivatives at the nuclei (original scheme II)
+        #   'full' : the full solvent potential V(r) as a one-electron operator (QE-like); the solvent still sees ESP charges
+        if backcoupling not in ('esp', 'full'):
+            raise ValueError("backcoupling must be 'esp' or 'full'")
+        if backcoupling == 'full' and scheme != 'esp':
+            raise ValueError("backcoupling='full' is only defined for scheme='esp'")
+        self.backcoupling = backcoupling
         
         # Results to be populated during run()
         self.E_gas = None
         self.E_tot = None
         self.E_solute_polarized = None
         self.E_pol_cost = None
+        self.exGF_gas_charges_kcal = None
+        self.excess_gas_charges_kcal = None
+        self.charges_gas = None
+        self.mol = self.mf_gas = self.dm = None
         self.exGF_kj = None
         self.exGF_kcal = None
         self.excess_kj = None
@@ -722,7 +779,7 @@ class RISM_SCF:
 
         print(f"\n==================================================")
         print(f"Initializing RISM-SCF Solvation Run")
-        print(f"  Scheme     : {scheme}")
+        print(f"  Scheme     : {scheme}" + (f" (back-coupling: {self.backcoupling})" if scheme == 'esp' else ""))
         print(f"  XC / basis : {self.xc} / {self.basis}")
         print(f"  Closure    : {self.closure}, T = {self.temperature} K, solvent = {self.solvent}, IDC = {self.gen_idc}")
         print(f"  Max Cycles : {max_cycles} (conv_tol {self.conv_tol:g} Eh, conv_tol_charge {self.conv_tol_charge:g} e)")
@@ -748,6 +805,7 @@ class RISM_SCF:
             charges = fit_esp_charges(mol, dm_current)
             print("Initial ESP-fitted charges:")
         print(charges)
+        charges_gas = np.array(charges, dtype=float)
 
         # Coordinates match exactly by construction because PySCF Mole was built directly from the GROMACS coordinates
         d = np.zeros(3)
@@ -784,6 +842,11 @@ class RISM_SCF:
             # A. Run 3D-RISM with the current charges
             print("Running 3D-RISM solver (EPISOL)...")
             sol = self._run_rism(gro_path, solute_path, charges, prefix)
+            if cycle == 1:
+                # Solvent response to the unpolarized (gas-phase) charges, kept for analysis
+                gf_kj, cl_kj = extract_free_energies_from_log(f"{prefix}.log")
+                self.exGF_gas_charges_kcal = gf_kj / 4.184 if gf_kj is not None else None
+                self.excess_gas_charges_kcal = cl_kj / 4.184 if cl_kj is not None else None
 
             # B. Solvent potential and its Fock-matrix contribution
             if scheme == 'esp':
@@ -796,9 +859,15 @@ class RISM_SCF:
                     pot_at_nuclei_kj = compute_solvent_potential_at_nuclei(sol, mol, d, solvent=solvent)
                 pot_at_nuclei = pot_at_nuclei_kj / HARTREE_TO_KJ
                 
-                print("Computing density-derivative contribution (Polarization back-reaction)...")
-                delta_F_solv = compute_fock_derivative(mol, pot_at_nuclei)
-                E_nuc_solv = np.sum(mol.atom_charges() * pot_at_nuclei)
+                if self.backcoupling == 'full':
+                    print("Computing full solvent-potential operator on the DFT grid (back-coupling = full)...")
+                    if cycle == 1:
+                        V_op = SolventPotentialOperator(mol)
+                    delta_F_solv, E_nuc_solv, _ = V_op.build(sol, solvent=solvent)
+                else:
+                    print("Computing density-derivative contribution (Polarization back-reaction)...")
+                    delta_F_solv = compute_fock_derivative(mol, pot_at_nuclei)
+                    E_nuc_solv = np.sum(mol.atom_charges() * pot_at_nuclei)
 
             elif scheme == 'mulliken':
                 # Scheme III: Mulliken Charge Fitting
@@ -966,6 +1035,8 @@ class RISM_SCF:
         self.excess_kcal = HNC_kj / 4.184 if HNC_kj is not None else None
         self.dG_solv_closure = dG_HNC_kcal / 627.509 if HNC_kj is not None else None
         self.charges = charges
+        self.charges_gas = charges_gas
+        self.mol, self.mf_gas, self.dm = mol, mf, dm_current
 
         # Save energy convergence plot non-blockingly
         plt.figure()
@@ -1211,6 +1282,8 @@ if __name__ == "__main__":
     parser.add_argument('--temperature', type=float, default=298.0, help='Solvent temperature in K (default: 298)')
     parser.add_argument('--solvent', type=str, default='tip3p', choices=sorted(SUPPORTED_SOLVENTS), help="Solvent model (default: 'tip3p')")
     parser.add_argument('--no-idc', action='store_true', help='Do not apply the ion-dipole correction (IDC) to the solute file')
+    parser.add_argument('--backcoupling', choices=['esp', 'full'], default='esp',
+                        help="Scheme II back-coupling: 'esp' (ESP-charge derivatives) or 'full' (solvent potential as a one-electron operator)")
     parser.add_argument('--conv-tol', type=float, default=1e-6, help='RISM-SCF energy convergence threshold in Hartree (default: 1e-6)')
     parser.add_argument('--conv-tol-charge', type=float, default=1e-4, help='RISM-SCF charge convergence threshold in e (default: 1e-4)')
     parser.add_argument('--basis', type=str, default='6-311++g**', help="Basis set for PySCF (default: '6-311++g**')")
@@ -1235,5 +1308,5 @@ if __name__ == "__main__":
     run_rism_scf(sdf_path, gro_path, top_path, scheme=scheme, max_cycles=args.max_cycles, basis=args.basis,
                  real_space=args.real_space, downsample=args.downsample, xc=args.xc, closure=args.closure,
                  temperature=args.temperature, solvent=args.solvent, gen_idc=not args.no_idc,
-                 conv_tol=args.conv_tol, conv_tol_charge=args.conv_tol_charge)
+                 conv_tol=args.conv_tol, conv_tol_charge=args.conv_tol_charge, backcoupling=args.backcoupling)
     
