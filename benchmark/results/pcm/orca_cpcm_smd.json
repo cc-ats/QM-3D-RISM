@@ -1,0 +1,20 @@
+{
+ "methane": {
+  "cpcm_dG_kcal": -0.38678375055368436,
+  "smd_dG_kcal": 2.1129245695497714,
+  "smd_cds_kcal": 2.7561613267753162,
+  "all_ok": true
+ },
+ "water": {
+  "cpcm_dG_kcal": -5.760759443503786,
+  "smd_dG_kcal": -6.771088713929514,
+  "smd_cds_kcal": 1.4419502159029118,
+  "all_ok": true
+ },
+ "acetic": {
+  "cpcm_dG_kcal": -6.85908416165358,
+  "smd_dG_kcal": -6.002238992203697,
+  "smd_cds_kcal": 3.917405357173438,
+  "all_ok": true
+ }
+}

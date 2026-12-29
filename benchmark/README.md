@@ -109,3 +109,65 @@ Raw results: `benchmark/results/full_backcoupling/`. 30 Å, PBE, TIP3P, KH, DRIS
   cavity); the polar molecules keep 0.5-0.9 too much E_pol and 0.4-1.3 too negative Δμ.
 - The mixed scheme (ESP charges for the solvent, full V for the electrons) is not variational: ΔG = E_pol + Δμ is
   evaluated as before, but the SCF energy is not stationary with respect to this functional. Forces would need care.
+
+## Follow-up tests (2026-12-28)
+
+All on the full-back-coupling results above. Raw numbers in `benchmark/results/{ljcut,nearfield,amber_compare,pcm}/`.
+
+**1. Acetic acid near-field at the full-coupling state** (`esp_nearfield.py ... --state full`; rebuilt dipole 2.8876 D
+matches the run). Replacing the ESP charges by the full density on the solvent side changes Δμ by **+0.91** to first
+order (+0.68 at the gas state), +0.64 of it from the 1.5-2.0 Å shell (the hydroxyl H, σ = 0.053 nm). For water at the
+same state it is -0.07. So for acetic acid the ESP solvent side is a real part of the Δμ gap (QE 2.41 vs ours 1.10).
+
+**2. LJ cutoff** (`ljcut_methane.sh`; EPISOL `-rlj`, Coulomb cutoff kept at 1 nm; methane, fixed final charges).
+
+| EPISOL LJ cutoff | Box | Δμ(KH) | Δμ(GF) |
+| --- | --- | --- | --- |
+| 1.0 nm (default) | 30 Å | 9.419 | 6.563 |
+| 1.0 nm | 50 Å | 9.419 | 6.563 |
+| 1.45 nm (QE 5σ, H-O) | 50 Å | 9.308 | 6.453 |
+| 1.64 nm (QE 5σ, C-O) | 50 Å | 9.291 | 6.436 |
+| 2.0 nm | 50 Å | 9.275 | 6.419 |
+| QE (`rmax_lj` = 5σ per pair) | 30 Å | 9.20 | 6.30 |
+
+The cutoff explains about 0.13 of methane's 0.22 (KH) gap; about 0.08-0.12 remains (1D solvent, grids). At 1.41 nm the
+cutoff lowers Δμ by 0.27 for acetic acid and by 0.06 for water (results/amber_compare).
+
+**3. EPISOL vs AmberTools 24 `rism3d.snglpnt`** (`amber_compare.py`, `amber_compare.sh`; Swan jobs 19629233, 19629680).
+Same fixed ESP charges (gas-phase and final solvated), same LJ, same TIP3P: Amber's `cTIP3P.mdl` has the same σ/ε as
+EPISOL's file; Amber's xvv from its own `rism1d` DRISM-KH (298 K, ε 78.41, 55.50 M). Amber: non-periodic, 30 Å box,
+0.25 Å grid, no tree approximations, tolerance 1e-8; it sets its LJ cutoff to 14.1 Å to fit the box (`--solvcut`
+has no effect), so EPISOL was rerun with `-rlj 1.41`. Δμ in kcal/mol:
+
+| Solute (charges) | EPISOL KH rlj 1.0 | EPISOL KH rlj 1.41 | Amber KH | EPISOL GF rlj 1.41 | Amber GF |
+| --- | --- | --- | --- | --- | --- |
+| water (gas) | 0.883 | 0.821 | 0.775 | -1.103 | -1.115 |
+| water (solv) | -3.610 | -3.671 | -3.737 | -5.679 | -5.713 |
+| methane (gas) | 9.434 | 9.328 | 9.284 | 6.472 | 6.486 |
+| methane (solv) | 9.419 | 9.313 | 9.270 | 6.458 | 6.472 |
+| acetic acid (gas) | 6.490 | 6.218 | 6.053 | 1.470 | 1.456 |
+| acetic acid (solv) | 1.104 | 0.832 | 0.650 | -4.024 | -4.056 |
+
+With the LJ cutoff matched the two solvers agree to ≤0.03 (GF) and 0.04-0.18 (KH). EPISOL's 3D solver is not the
+source of the QE gap. The EPISOL rlj 1.0 column reproduces the SCF runs' stored values exactly.
+
+**4. Continuum solvation and experiment.** Same geometry, PBE and basis; fixed geometry, ΔG = E_solv - E_gas.
+ORCA 6.1 CPCM/SMD (Swan job 19629258, `orca_smd.py`, `orca_smd.sh`); PySCF IEF-PCM (`pcm_compare.py`; the pip PySCF
+lacks SMD's CDS module). ΔG(PC+) = E_pol(full coupling) + Amber PC+ Δμ at the solvated charges (mixes codes; see 3).
+Experiment: FreeSolv v0.52 (methane 2.00 ± 0.20, acetic acid -6.69 ± 0.60); water -6.3 (Ben-Naim & Marcus 1984, not re-checked).
+
+| Method | Water | Methane | Acetic acid | MAE |
+| --- | --- | --- | --- | --- |
+| 3D-RISM-KH, ours (full coupling) | -1.18 | 9.43 | 4.11 | 7.8 |
+| 3D-RISM-GF, ours | -3.18 | 6.58 | -0.74 | 4.5 |
+| 3D-RISM-KH + PC+ (Amber Δμ) | -5.95 | 0.53 | -8.96 | 1.4 |
+| PySCF IEF-PCM (electrostatics only) | -5.73 | -0.38 | -6.84 | - |
+| ORCA CPCM (electrostatics only) | -5.76 | -0.39 | -6.86 | - |
+| ORCA SMD | -6.77 | 2.11 | -6.00 | 0.4 |
+| Experiment | -6.3 | 2.00 | -6.69 | |
+
+Uncorrected 3D-RISM free energies are far worse than SMD here, mostly from the volume term (methane +7.4 off).
+PC+ removes most of it but overshoots acetic acid. Caveats: three molecules; SMD was parametrised against
+experimental hydration data that (to my knowledge, not checked) include these molecules; IEF-PCM/CPCM lack
+non-electrostatic terms and are not full ΔG. A fair accuracy test needs a larger set (e.g. `SAMPL.csv`) with
+corrected RISM free energies.

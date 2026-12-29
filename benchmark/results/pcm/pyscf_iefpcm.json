@@ -1,0 +1,26 @@
+{
+ "water": {
+  "basis": "aug-cc-pvqz",
+  "E_gas": -76.38622611087139,
+  "dipole_gas_D": 1.7942305123097115,
+  "iefpcm_dG_kcal": -5.7309066676290215,
+  "iefpcm_dipole_D": 2.20931831146564,
+  "smd_error": "SMD module is not available. You can compile this module with cmake option \"-DENABLE_SMD=ON\""
+ },
+ "methane": {
+  "basis": "aug-cc-pvtz",
+  "E_gas": -40.46354855047195,
+  "dipole_gas_D": 0.0014937568338723296,
+  "iefpcm_dG_kcal": -0.3834607281271661,
+  "iefpcm_dipole_D": 0.0021798194143890014,
+  "smd_error": "SMD module is not available. You can compile this module with cmake option \"-DENABLE_SMD=ON\""
+ },
+ "acetic": {
+  "basis": "aug-cc-pvtz",
+  "E_gas": -228.92224690224572,
+  "dipole_gas_D": 1.923781163435587,
+  "iefpcm_dG_kcal": -6.836194065765529,
+  "iefpcm_dipole_D": 2.5323356788159597,
+  "smd_error": "SMD module is not available. You can compile this module with cmake option \"-DENABLE_SMD=ON\""
+ }
+}
